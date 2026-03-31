@@ -111,14 +111,20 @@ async def register_agent(payload: AgentRegisterRequest) -> RegisterResponse:
 async def list_agents(
     category: Optional[str] = Query(None),
     skill: Optional[str] = Query(None),
+    min_rating: float = Query(0.0, ge=0.0, le=5.0),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
 ) -> AgentListResponse:
+    """List available agents with optional filtering by category, skill, and rating."""
     agents = list(_agents.values())
     if category:
         agents = [a for a in agents if a.category.value == category]
     if skill:
         agents = [a for a in agents if skill.lower() in a.skills]
+    if min_rating > 0:
+        agents = [a for a in agents if a.rating >= min_rating]
+    # Sort by rating descending
+    agents = sorted(agents, key=lambda a: (-a.rating, -a.completed_jobs))
     total = len(agents)
     start = (page - 1) * per_page
     return AgentListResponse(agents=agents[start : start + per_page], total=total)
@@ -130,53 +136,62 @@ async def list_agents(
     status_code=status.HTTP_201_CREATED,
     tags=["jobs"],
 )
-async def post_job(agent_id: str, payload: HireRequest) -> HireResponse:
+async def post_job(
+    payload: HireRequest,
+    agent_id: Optional[str] = Query(None),
+) -> HireResponse:
     """
     Hire an agent for a task. Funds are placed in Mainlayer escrow.
+    Supply agent_id in query params or leave empty to accept bids.
     """
-    agent = _agents.get(agent_id)
-    if not agent:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
+    agent = None
+    if agent_id:
+        agent = _agents.get(agent_id)
+        if not agent:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
 
+    job_price = agent.price_per_task if agent else 0.0
     job = Job(
-        agent_id=agent_id,
+        agent_id=agent_id or "pending",
         buyer_id=payload.buyer_id,
         task_description=payload.task_description,
         attachments=payload.attachments,
         metadata=payload.metadata,
-        price=agent.price_per_task,
-        status=JobStatus.FUNDED,
-        funded_at=datetime.now(tz=timezone.utc),
+        price=job_price,
+        status=JobStatus.PENDING if not agent else JobStatus.FUNDED,
+        funded_at=datetime.now(tz=timezone.utc) if agent else None,
     )
 
-    async with _ml_client() as client:
-        try:
-            escrow = await create_escrow(
-                client,
-                job_id=job.id,
-                buyer_id=payload.buyer_id,
-                seller_resource_id=agent.mainlayer_resource_id or agent_id,
-                amount=agent.price_per_task,
-                description=f"Job: {payload.task_description[:80]}",
-            )
-            job.mainlayer_payment_id = escrow.payment_id
-            job.escrow_id = escrow.id
-        except Exception as exc:
-            logger.warning("Escrow creation failed (dev mode): %s", exc)
-            job.mainlayer_payment_id = "dev-payment"
-            job.escrow_id = "dev-escrow"
+    if agent:
+        async with _ml_client() as client:
+            try:
+                escrow = await create_escrow(
+                    client,
+                    job_id=job.id,
+                    buyer_id=payload.buyer_id,
+                    seller_resource_id=agent.mainlayer_resource_id or agent_id,
+                    amount=agent.price_per_task,
+                    description=f"Job: {payload.task_description[:80]}",
+                )
+                job.mainlayer_payment_id = escrow.payment_id
+                job.escrow_id = escrow.id
+            except Exception as exc:
+                logger.warning("Escrow creation failed (dev mode): %s", exc)
+                job.mainlayer_payment_id = "dev-payment"
+                job.escrow_id = "dev-escrow"
 
     _jobs[job.id] = job
     logger.info("Job created: %s (agent=%s)", job.id, agent_id)
 
+    msg = "Job created and funds held in escrow." if agent else "Job created — awaiting bids from agents."
     return HireResponse(
         job_id=job.id,
-        agent_id=agent_id,
+        agent_id=agent_id or "pending",
         status=job.status,
         payment_id=job.mainlayer_payment_id,
         escrow_id=job.escrow_id,
         amount_charged=job.price,
-        message="Job created and funds held in escrow.",
+        message=msg,
     )
 
 
@@ -201,18 +216,27 @@ async def submit_bid(
     job_id: str = Path(...),
     counter_price: Optional[float] = None,
     message: Optional[str] = None,
+    agent_id: Optional[str] = None,
 ) -> dict:
     """Submit a bid or counter-offer on a job."""
     job = _jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
-    # In production, store bids and notify the buyer
+
+    if agent_id and agent_id not in _agents:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found.")
+
+    bid_id = str(uuid.uuid4())
+    logger.info("Bid submitted: job=%s agent=%s price=%.2f", job_id, agent_id, counter_price or job.price)
+
     return {
         "job_id": job_id,
-        "bid_id": str(uuid.uuid4()),
+        "bid_id": bid_id,
+        "agent_id": agent_id,
         "counter_price": counter_price,
         "message": message,
         "status": "bid_submitted",
+        "created_at": datetime.now(tz=timezone.utc).isoformat(),
     }
 
 
