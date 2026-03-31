@@ -1,7 +1,7 @@
 """
 Mainlayer API client — Stripe for AI agents.
 
-Base URL: https://api.mainlayer.xyz
+Base URL: https://api.mainlayer.fr
 Auth:     Authorization: Bearer <MAINLAYER_API_KEY>
 
 Covers:
@@ -26,7 +26,7 @@ from tenacity import (
 
 logger = logging.getLogger(__name__)
 
-MAINLAYER_BASE_URL = os.getenv("MAINLAYER_BASE_URL", "https://api.mainlayer.xyz")
+MAINLAYER_BASE_URL = os.getenv("MAINLAYER_BASE_URL", "https://api.mainlayer.fr")
 MAINLAYER_API_KEY = os.getenv("MAINLAYER_API_KEY", "")
 REQUEST_TIMEOUT = float(os.getenv("MAINLAYER_TIMEOUT", "15"))
 
